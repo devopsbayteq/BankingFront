@@ -38,7 +38,41 @@ aws amplify create-branch \
 Guarda el `appId` devuelto. Para una SPA (Vite/React) añade en la consola de Amplify una redirect rule:
 `200 rewrite` de `/<*>` a `/index.html` para que el routing del cliente funcione.
 
-### 2. Autenticación: rol IAM con OIDC (recomendado, sin llaves estáticas)
+### 2. Autenticación: IAM user existente (con access keys)
+
+Reutilizas tu IAM user actual. Solo debes **adjuntarle una policy** con permisos de Amplify
+(`amplify-deploy-policy.json`):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": [
+      "amplify:CreateDeployment",
+      "amplify:StartDeployment",
+      "amplify:GetJob",
+      "amplify:GetBranch",
+      "amplify:GetApp"
+    ],
+    "Resource": "arn:aws:amplify:us-east-1:<ACCOUNT_ID>:apps/<APP_ID>/*"
+  }]
+}
+```
+
+```bash
+aws iam put-user-policy \
+  --user-name <TU_IAM_USER> \
+  --policy-name amplify-deploy \
+  --policy-document file://amplify-deploy-policy.json
+```
+
+Genera (o reutiliza) un access key del user y guárdalo como secrets en GitHub
+(`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`).
+
+---
+
+### 2-bis. (Opcional) Alternativa con rol IAM + OIDC (sin llaves estáticas)
 
 **a) OIDC provider de GitHub (una vez por cuenta):**
 
@@ -109,7 +143,8 @@ Anota el ARN: `arn:aws:iam::<ACCOUNT_ID>:role/github-amplify-deploy`.
 ### Secrets (`Settings > Secrets and variables > Actions > Secrets`)
 | Nombre | Valor |
 |--------|-------|
-| `AWS_DEPLOY_ROLE_ARN` | ARN del rol IAM |
+| `AWS_ACCESS_KEY_ID` | Access key del IAM user |
+| `AWS_SECRET_ACCESS_KEY` | Secret del IAM user |
 
 ### Variables (`Settings > Secrets and variables > Actions > Variables`)
 | Nombre | Ejemplo | Uso |
