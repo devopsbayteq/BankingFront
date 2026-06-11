@@ -1,0 +1,185 @@
+name: CI/CD - BankingFront
+
+# Build, test, static analysis, security scan and deploy to AWS Amplify Hosting
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Required for AWS OIDC auth and CodeQL/security uploads
+permissions:
+  contents: read
+  id-token: write          # needed to request the OIDC JWT for AWS
+  security-events: write   # needed to upload CodeQL results
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '22'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Build + Unit tests
+  # ---------------------------------------------------------------------------
+  build-test:
+    name: Build & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests (Vitest + coverage)
+        run: npm run test:coverage
+
+      - name: Build (tsc + vite build)
+        run: npm run build
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/
+          retention-days: 7
+
+      - name: Upload build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 2. Static code analysis (ESLint + TypeScript)
+  # ---------------------------------------------------------------------------
+  static-analysis:
+    name: Static Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: ESLint
+        run: npm run lint
+
+      - name: TypeScript type check
+        run: npm run typecheck
+
+  # ---------------------------------------------------------------------------
+  # 3. Security analysis (dependency audit + CodeQL SAST)
+  # ---------------------------------------------------------------------------
+  security:
+    name: Security Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: npm audit (dependency vulnerabilities)
+        run: npm audit --audit-level=high
+        continue-on-error: true   # report but don't hard-fail the pipeline
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+
+      - name: CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: '/language:javascript-typescript'
+
+  # ---------------------------------------------------------------------------
+  # 4. Deploy to AWS Amplify Hosting (only on push to main)
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to AWS Amplify
+    runs-on: ubuntu-latest
+    needs: [build-test, static-analysis, security]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment:
+      name: production
+    steps:
+      - name: Download build output
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Zip build output
+        run: cd dist && zip -r ../dist.zip . && cd ..
+
+      - name: Create Amplify deployment
+        id: create
+        run: |
+          RESP=$(aws amplify create-deployment \
+            --app-id "${{ vars.AMPLIFY_APP_ID }}" \
+            --branch-name "${{ vars.AMPLIFY_BRANCH_NAME }}" \
+            --output json)
+          echo "jobId=$(echo "$RESP" | jq -r '.jobId')" >> "$GITHUB_OUTPUT"
+          echo "uploadUrl=$(echo "$RESP" | jq -r '.zipUploadUrl')" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact to Amplify
+        run: |
+          curl -fsSL -X PUT \
+            -H 'Content-Type: application/zip' \
+            --upload-file dist.zip \
+            "${{ steps.create.outputs.uploadUrl }}"
+
+      - name: Start Amplify deployment
+        run: |
+          aws amplify start-deployment \
+            --app-id "${{ vars.AMPLIFY_APP_ID }}" \
+            --branch-name "${{ vars.AMPLIFY_BRANCH_NAME }}" \
+            --job-id "${{ steps.create.outputs.jobId }}"
+
+      - name: Wait for deployment to succeed
+        run: |
+          APP_ID="${{ vars.AMPLIFY_APP_ID }}"
+          BRANCH="${{ vars.AMPLIFY_BRANCH_NAME }}"
+          JOB_ID="${{ steps.create.outputs.jobId }}"
+          for i in $(seq 1 40); do
+            STATUS=$(aws amplify get-job --app-id "$APP_ID" --branch-name "$BRANCH" --job-id "$JOB_ID" --query 'job.summary.status' --output text)
+            echo "Amplify job status: $STATUS"
+            case "$STATUS" in
+              SUCCEED) echo "Deployment succeeded"; exit 0 ;;
+              FAILED|CANCELLED) echo "Deployment $STATUS"; exit 1 ;;
+              *) sleep 15 ;;
+            esac
+          done
+          echo "Timed out waiting for Amplify deployment"; exit 1
